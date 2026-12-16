@@ -669,6 +669,10 @@ if(HASTUR_WITH_ONNX)
   )
   target_include_directories(hastur_track PRIVATE src tools vendor)
   target_link_libraries(hastur_track PRIVATE onnxruntime hastur_modelcrypt ${HASTUR_FS_LIB})
+  # The checkpoint file format. No models needed: track_checkpoint_validate <scratch dir>
+  add_executable(track_checkpoint_validate tests/track_checkpoint_validate.cpp)
+  target_include_directories(track_checkpoint_validate PRIVATE src)
+  target_link_libraries(track_checkpoint_validate PRIVATE onnxruntime ${HASTUR_FS_LIB})
   # No M_PI here (CameraSolver.cpp is not in this target), but NOMINMAX keeps the
   # windows.h min/max macros away from std:: in anything vendored transitively.
   if(MSVC)
