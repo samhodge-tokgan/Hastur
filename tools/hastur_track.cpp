@@ -21,6 +21,10 @@
 //   hastur_track --in 'plate_%04d.png' --out <dir> --first N --last N
 //                --models <dir with G1.onnx..G5.onnx + const_*.npy>
 //                [--seed -1] [--score 0.5] [--nms 0.1] [--no-bidir] [--units 0]
+//                [--checkpoint FILE [--checkpoint-every 60] [--resume]]
+//
+// --checkpoint saves the run's state to FILE about once a minute; the same command with --resume then carries
+// on from there and writes the same tracks. The frames, models and provider must not have changed.
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -69,7 +73,8 @@ int main(int argc, char** argv) {
     std::fprintf(stderr,
                  "usage: hastur_track --in <pat> --out <dir> --first N --last N "
                  "--models <dir> [--seed -1] [--score 0.5] [--nms 0.1] "
-                 "[--no-bidir] [--units 0]\n");
+                 "[--no-bidir] [--units 0] "
+                 "[--checkpoint FILE [--checkpoint-every SECONDS] [--resume]]\n");
     return 2;
   }
   const int first = std::atoi(firstS), last = std::atoi(lastS);
@@ -87,6 +92,10 @@ int main(int argc, char** argv) {
   // explicit --cpu-only request is honoured, and it skips the provider-load
   // errors that otherwise dominate the log on a machine with no GPU.
   opt.ep = std::getenv("HASTUR_TRACK_CPU") ? hastur::Ep::Cpu : hastur::Ep::Auto;
+
+  if (const char* c = arg(argc, argv, "--checkpoint")) opt.checkpoint = c;
+  if (const char* s = arg(argc, argv, "--checkpoint-every")) opt.checkpoint_every_s = std::atof(s);
+  opt.resume = flag(argc, argv, "--resume");
 
   // Top-down 8-bit RGB PNGs (already srgb_texture), as [0,1] floats.
   auto source = [&](long frame, std::vector<float>& rgb, int& W, int& H) {
