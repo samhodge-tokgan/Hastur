@@ -6,8 +6,10 @@
 // optional progress callback are new. Keep it byte-for-byte equivalent to
 // Sam3TrackerPlugin::RunPrepass, as hastur_track always was.
 #include "Sam3VideoTrack.h"
+#include "Sam3TrackCheckpoint.h"
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
@@ -196,6 +198,65 @@ Sam3VideoTrackResult RunSam3VideoTrack(const MultiPaths& models, const Sam3Frame
                scoreThresh, nmsIou, static_cast<int>(opt.bidir),
                static_cast<int>(std::min<size_t>(N, budget / frame_bytes)), N);
 
+  // ---- checkpoint: `at` is the state between two frames; see Sam3TrackCheckpoint.h ----
+  const fs::path sdir(out_dir);
+  const fs::path mdir = sdir / "masks";
+  { std::error_code ec; fs::create_directories(mdir, ec); }
+  using Ckpt = Sam3TrackCheckpoint;
+  Ckpt at;
+  bool resumed = false;
+  {
+    char key[256];
+    std::snprintf(key, sizeof(key), "first=%ld last=%ld seed=%ld score=%.9g nms=%.9g bidir=%d accel=%d", first, last,
+                  opt.seed, scoreThresh, nmsIou, static_cast<int>(opt.bidir), static_cast<int>(eng.accelerator_active()));
+    if (opt.resume && !opt.checkpoint.empty()) {
+      const char* why = nullptr;
+      if (!LoadCheckpoint(opt.checkpoint, at)) why = "there is no usable checkpoint";
+      else if (at.key != key) why = "the checkpoint is of a run with other options";
+      else
+        for (const auto& r : at.rows) {
+          std::error_code ec;
+          if (fs::file_size(sdir / r.rel, ec) != static_cast<uintmax_t>(12 + kIn * kIn) || ec) {
+            why = "a mask it had written is missing";
+            break;
+          }
+        }
+      if (why) std::fprintf(stderr, "[%s] not resuming: %s; starting from the beginning\n", tag, why);
+      resumed = !why;
+    }
+    if (!resumed) {
+      at = Ckpt{};
+      std::error_code ec;
+      if (!opt.checkpoint.empty()) fs::remove(opt.checkpoint, ec);
+    }
+    at.key = key;
+    if (at.plateW) { plateW = at.plateW; plateH = at.plateH; }
+  }
+  using Clock = std::chrono::steady_clock;
+  const auto since = [](Clock::time_point t) { return std::chrono::duration<double>(Clock::now() - t).count(); };
+  auto saved_at = Clock::now();
+  double save_s = 0.0;
+  bool can_save = !opt.checkpoint.empty();
+  // Called between frames. `fill` completes `at`, and runs only when it is time to save.
+  auto checkpoint = [&](Ckpt::Phase phase, int next, auto&& fill) {
+    if (!can_save || since(saved_at) < std::max(opt.checkpoint_every_s, 20.0 * save_s)) return;
+    const auto t = Clock::now();
+    at.phase = phase;
+    at.next = next;
+    at.plateW = plateW;
+    at.plateH = plateH;
+    fill();
+    if (!SaveCheckpoint(opt.checkpoint, at)) {
+      std::fprintf(stderr, "[%s] could not write %s; carrying on without checkpoints\n", tag, opt.checkpoint.c_str());
+      can_save = false;
+    }
+    saved_at = Clock::now();
+    save_s = since(t);
+  };
+  if (resumed)
+    std::fprintf(stderr, "[%s] resuming the %s pass at frame %d\n", tag,
+                 at.phase == Ckpt::Scan ? "scan" : at.phase == Ckpt::Forward ? "forward" : "backward", at.next);
+
   // ---- seed frame (idx space). -1 => auto max-visibility scan. ----
   int SEED = 0;
   if (opt.seed >= 0) {
@@ -203,9 +264,13 @@ Sam3VideoTrackResult RunSam3VideoTrack(const MultiPaths& models, const Sam3Frame
     if (s < 0) s = 0;
     if (s > N - 1) s = N - 1;
     SEED = static_cast<int>(s);
+  } else if (resumed && at.phase != Ckpt::Scan) {
+    SEED = at.seed;
   } else {
-    double best = -1.0;
-    for (int f = 0; f < N; ++f) {
+    double best = at.best;
+    SEED = at.seed;
+    for (int f = at.next; f < N; ++f) {
+      checkpoint(Ckpt::Scan, f, [&] { at.best = best; at.seed = SEED; });
       progress("scan", f, N);
       const std::vector<float>* chw = getFrame(f);
       if (!chw) continue;
@@ -228,11 +293,7 @@ Sam3VideoTrackResult RunSam3VideoTrack(const MultiPaths& models, const Sam3Frame
   const float TRK_ASSOC = kTrkAssocIou;  // 0.5
   const int PRUNE_UNMATCHED = 8;
 
-  const fs::path sdir(out_dir);
-  const fs::path mdir = sdir / "masks";
-  { std::error_code ec; fs::create_directories(mdir, ec); }
-  struct MaskRow { long frame; int id; int x0, y0, x1, y1; std::string rel; };
-  std::vector<MaskRow> track_rows;
+  std::vector<Ckpt::Row>& track_rows = at.rows;
   auto write_mask = [&](long frame, int id, const std::vector<float>& hi) {
     if (static_cast<int>(hi.size()) < kIn * kIn) return;
     int x0 = kIn, y0 = kIn, x1 = -1, y1 = -1;
@@ -300,7 +361,11 @@ Sam3VideoTrackResult RunSam3VideoTrack(const MultiPaths& models, const Sam3Frame
   };
 
   // ---- seed all detections at the seed frame ----
-  {
+  const bool tracking = resumed && at.phase != Ckpt::Scan;
+  if (tracking) {
+    tracks = std::move(at.tracks);
+    next_id = at.next_id;
+  } else {
     const std::vector<float>* chw = getFrame(SEED);
     if (!chw) throw std::runtime_error("seed frame unreadable");
     eng.BeginFrame(chw->data(), SEED, N);
@@ -315,13 +380,24 @@ Sam3VideoTrackResult RunSam3VideoTrack(const MultiPaths& models, const Sam3Frame
   }
 
   // snapshot seed-frame state for the backward pass (forward mutates tracks).
-  std::vector<Sam3MultiTracker::ObjState> seed_snapshot = tracks;
-  const int seed_next_id = next_id;
+  // It lives in `at`, so a checkpoint of the forward pass carries it.
+  at.seed = SEED;
+  if (!tracking) {
+    if (opt.bidir) at.seed_tracks = tracks;
+    at.seed_next_id = next_id;
+  }
+  // Moved in and out again: the state is too big to copy for each save.
+  auto save_tracks = [&](Ckpt::Phase phase, int next) {
+    checkpoint(phase, next, [&] { at.tracks.swap(tracks); at.next_id = next_id; });
+    if (!at.tracks.empty()) { at.tracks.swap(tracks); at.tracks.clear(); }
+  };
 
   // ---- FORWARD pass: seed+1 .. N-1 ----
   std::fprintf(stderr, "[%s] forward pass %d -> %d\n", tag, SEED + 1, N - 1);
   const int nfwd = N - 1 - SEED;
-  for (int f = SEED + 1; f < N; ++f) {
+  const bool in_backward = tracking && at.phase == Ckpt::Backward;
+  for (int f = in_backward ? N : tracking ? at.next : SEED + 1; f < N; ++f) {
+    save_tracks(Ckpt::Forward, f);
     progress("forward", f - SEED - 1, nfwd);
     const std::vector<float>* chw = getFrame(f);
     if (chw) { eng.BeginFrame(chw->data(), f, N); process_frame(f, false); record_frame(f); }
@@ -330,10 +406,14 @@ Sam3VideoTrackResult RunSam3VideoTrack(const MultiPaths& models, const Sam3Frame
 
   // ---- BACKWARD pass: restore snapshot, seed-1 .. 0 ----
   if (opt.bidir) {
-    tracks = seed_snapshot;
-    next_id = seed_next_id;
+    if (!in_backward) {
+      tracks = std::move(at.seed_tracks);
+      at.seed_tracks.clear();
+      next_id = at.seed_next_id;
+    }
     std::fprintf(stderr, "[%s] backward pass %d -> %d\n", tag, SEED - 1, 0);
-    for (int f = SEED - 1; f >= 0; --f) {
+    for (int f = in_backward ? at.next : SEED - 1; f >= 0; --f) {
+      save_tracks(Ckpt::Backward, f);
       progress("backward", SEED - 1 - f, SEED);
       const std::vector<float>* chw = getFrame(f);
       if (chw) { eng.BeginFrame(chw->data(), f, N); process_frame(f, true); record_frame(f); }
@@ -363,6 +443,7 @@ Sam3VideoTrackResult RunSam3VideoTrack(const MultiPaths& models, const Sam3Frame
   if (!tt) throw std::runtime_error("cannot write " + (sdir / "tracks.txt").string());
   std::fprintf(stderr, "[%s] wrote %s/tracks.txt (%zu rows, %zu ids) + masks/\n",
                tag, sdir.string().c_str(), track_rows.size(), ids.size());
+  if (!opt.checkpoint.empty()) { std::error_code ec; fs::remove(opt.checkpoint, ec); }
   // An empty-but-successfully-written clip (0 detected persons) is a SUCCESS: the
   // header-only tracks.txt is the valid empty form ExternalTracks already accepts.
   return {track_rows.size(), ids.size()};

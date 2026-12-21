@@ -49,6 +49,17 @@ struct Sam3VideoTrackOptions {
   int device = 0;            // CUDA device ordinal (ignored by CoreML/CPU)
   const char* log_tag = "hastur_track";  // stderr prefix
   Sam3Progress progress;     // optional
+
+  // Save the run's state here as it goes ("" = never), so that a stopped run can be resumed. Removed when the
+  // tracks are written. About 50 MB per person on screen.
+  std::string checkpoint;
+  // Seconds of work between saves. A save waits for the end of a frame, and for 20x as long as the last one
+  // took, so it never costs more than about 5% of a run.
+  double checkpoint_every_s = 60.0;
+  // Carry on from `checkpoint` if it holds a run with these same options and frames; otherwise start from the
+  // beginning. The result is the one an unbroken run writes. The caller answers for the frames' contents, the
+  // models and the execution provider being the same: none of those is checked.
+  bool resume = false;
 };
 
 struct Sam3VideoTrackResult {

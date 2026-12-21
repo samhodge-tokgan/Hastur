@@ -95,6 +95,7 @@ jobs:
           set -euo pipefail
           ./build/aov_validate
           ./build/external_tracks_validate
+          ./build/track_checkpoint_validate "$(mktemp -d)"
           ./build/skeleton_validate
           ./build/voronoi_validate
           ./build/matte_partition_validate
