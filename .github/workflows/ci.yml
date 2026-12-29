@@ -107,6 +107,7 @@ jobs:
           name: Sam3dBody-ofx-bundle
           path: build/Sam3dBody.ofx.bundle
           if-no-files-found: error
+          retention-days: 3
 
   build-linux:
     name: Build .ofx bundle (ONNX/CUDA, Linux x86_64)
@@ -184,6 +185,7 @@ jobs:
           name: Sam3dBody-ofx-bundle-linux
           path: build/Sam3dBody.ofx.bundle
           if-no-files-found: error
+          retention-days: 3
 
   build-windows:
     name: Build .ofx bundle (ONNX/CUDA, Windows x64)
@@ -272,3 +274,4 @@ jobs:
           name: Sam3dBody-ofx-bundle-windows
           path: build/Sam3dBody.ofx.bundle
           if-no-files-found: error
+          retention-days: 3
